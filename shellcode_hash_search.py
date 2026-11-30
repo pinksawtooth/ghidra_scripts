@@ -12,6 +12,7 @@ import re
 import sqlite3
 import struct
 
+from jpype import JArray, JByte
 from ghidra.program.model.listing import CodeUnit
 from ghidra.program.model.address import AddressSet
 from ghidra.program.model.data import (
@@ -21,6 +22,7 @@ from ghidra.program.model.data import (
     StructureDataType,
 )
 from ghidra.program.model.lang import OperandType
+from ghidra.program.model.mem import MemoryAccessException
 from ghidra.program.flatapi import FlatProgramAPI
 try:
     from ghidra.features.base.values import GhidraValuesMap
@@ -85,6 +87,9 @@ SQL_ADJUST_CACHE_SIZE = "PRAGMA cache_size=200000;"
 class SymbolHash(object):
     def __init__(self, hash_val, symbol_name, lib_name, hash_name, hash_size):
         self.hash_val = hash_val
+        # Earlier database builders stored PE export names as SQLite BLOBs.
+        if isinstance(symbol_name, bytes):
+            symbol_name = symbol_name.decode("latin-1")
         self.symbol_name = symbol_name
         self.lib_name = lib_name
         self.hash_name = hash_name
@@ -117,7 +122,11 @@ class DbStore(object):
     def __init__(self, db_path):
         self.db_path = db_path
         self.conn = sqlite3.connect(db_path)
-        self.conn.execute(SQL_ADJUST_CACHE_SIZE)
+        try:
+            self.conn.execute(SQL_ADJUST_CACHE_SIZE)
+        except sqlite3.Error:
+            self.close()
+            raise
         self._cache = {}
         self._cache_limit = 8192
 
@@ -197,9 +206,10 @@ def append_eol_comment(addr, comment):
 
 def get_script_dir():
     try:
-        return sourceFile.getParent().getFile(False).getPath()
-    except Exception:
-        # Fallback for non-standard execution
+        return str(getSourceFile().getParentFile().getAbsolutePath())
+    except (NameError, AttributeError):
+        if "__file__" in globals():
+            return os.path.dirname(os.path.abspath(__file__))
         return os.getcwd()
 
 
@@ -309,7 +319,7 @@ class ShellcodeHashSearcher(object):
         listing = currentProgram.getListing()
         for inst in listing.getInstructions(address_set, True):
             if monitor is not None:
-                monitor.checkCanceled()
+                monitor.checkCancelled()
             for i in range(inst.getNumOperands()):
                 op_type = inst.getOperandType(i)
                 if not OperandType.isScalar(op_type):
@@ -343,7 +353,7 @@ class ShellcodeHashSearcher(object):
         chunk_size = 1024 * 1024
         for addr_range in address_set.getAddressRanges():
             if monitor is not None:
-                monitor.checkCanceled()
+                monitor.checkCancelled()
             start = addr_range.getMinAddress()
             end = addr_range.getMaxAddress()
             length = int(end.subtract(start)) + 1
@@ -351,14 +361,16 @@ class ShellcodeHashSearcher(object):
             tail = b""
             while offset < length:
                 if monitor is not None:
-                    monitor.checkCanceled()
+                    monitor.checkCancelled()
                 read_len = min(chunk_size, length - offset)
-                buf = bytearray(read_len)
+                buf = JArray(JByte)(read_len)
                 try:
-                    memory.getBytes(start.add(offset), buf)
-                except Exception:
+                    count = memory.getBytes(start.add(offset), buf)
+                except MemoryAccessException:
                     break
-                data = tail + bytes(buf)
+                if count == 0:
+                    break
+                data = tail + memoryview(buf)[:count].tobytes()
                 base_offset = offset - len(tail)
                 for i in range(0, len(data) - 3):
                     val = struct.unpack_from("<I", data, i)[0]
@@ -374,19 +386,21 @@ class ShellcodeHashSearcher(object):
                             self.add_hit(addr, sym)
                             self.markup_line(addr, sym)
                 tail = data[-3:] if len(data) >= 3 else data
-                offset += read_len
+                offset += count
 
     def run(self):
         address_set = self.params.address_set
-        if self.params.search_push_args:
-            logger.info("Searching for immediate hash operands...")
-            self.look_for_op_args(address_set)
-        if self.params.search_dword_array:
-            logger.info("Searching for dword hash arrays...")
-            self.look_for_dword_array(address_set)
-        if self.params.create_struct:
-            self.post_process_hits()
-        self.dbstore.close()
+        try:
+            if self.params.search_push_args:
+                logger.info("Searching for immediate hash operands...")
+                self.look_for_op_args(address_set)
+            if self.params.search_dword_array:
+                logger.info("Searching for dword hash arrays...")
+                self.look_for_dword_array(address_set)
+            if self.params.create_struct:
+                self.post_process_hits()
+        finally:
+            self.dbstore.close()
         logger.info("Done.")
 
     def get_scalar_bit_length(self, scalar):
@@ -492,8 +506,9 @@ def main():
         if db_file is None:
             logger.info("No database selected.")
             return
-        db_path = db_file.getAbsolutePath()
+        db_path = str(db_file.getAbsolutePath())
 
+    print("Opening hash database: {}".format(db_path))
     dbstore = DbStore(db_path)
     params.hash_types = dbstore.get_all_hash_types()
     logger.info("Loaded %d hash types.", len(params.hash_types))

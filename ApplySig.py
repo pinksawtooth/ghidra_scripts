@@ -20,6 +20,7 @@ except ImportError:
 
 from itertools import islice
 from io import StringIO, BytesIO
+from jpype import JArray, JByte
 
 import zlib
 import struct
@@ -420,7 +421,7 @@ def parse_header(f):
     library_name_len = read_u8(f)
     ctypes_crc16 = read_u16le(f)
 
-    n_functions = None
+    n_functions = old_n_functions
     pattern_size = None
     if version >= 6:
         n_functions = read_u32le(f)
@@ -622,15 +623,20 @@ def match_node_pattern(node, buff, offset):
 
 
 def match_module(module, buff, addr, offset, callback):
-    buff_size = len(buff) - offset
-    if module.crc_length < buff_size and module.crc16 != crc16(buff[offset:offset+module.crc_length]):
+    crc_end = offset + module.crc_length
+    if crc_end > len(buff):
+        return False
+    if module.crc_length and module.crc16 != crc16(buff[offset:crc_end]):
         return False
 
     for tb in module.tail_bytes:
-        tb_val = buff[offset+module.crc_length+tb.offset]
+        index = crc_end + tb.offset
+        if index >= len(buff):
+            return False
+        tb_val = buff[index]
         if not isinstance(tb_val, int):
             tb_val = ord(tb_val)
-        if module.crc_length + tb.offset < buff_size and tb_val != tb.value:
+        if (tb_val & 0xff) != tb.value:
             return False
 
     for func in module.public_functions:
@@ -668,16 +674,6 @@ def ask_sig():
         return None
 
 
-def get_function_end(func):
-    blocks = func.getBody().toList()
-    max_addr = 0
-    for block in blocks:
-        block_max = int(block.getMaxAddress().toString(), 16)
-        if block_max > max_addr:
-            max_addr = block_max
-    return max_addr
-
-
 def rename_function(addr, func):
     global rename_cnt
     name = func.name
@@ -690,12 +686,15 @@ def rename_function(addr, func):
 
 
 def apply_sig(flirt):
+    memory = currentProgram.getMemory()
     func = flatapi.getFirstFunction()
     while func is not None:
-        func_start = int(func.entryPoint.toString(), 16)
-        func_end = get_function_end(func)
-        func_buf = flatapi.getBytes(flatapi.toAddr(hex(func_start)), func_end - func_start + 0x100)
-        match_function(flirt, func_buf, func_start, rename_function)
+        entry = func.getEntryPoint()
+        read_length = func.getBody().getMaxAddress().subtract(entry) + 0x100
+        buf = JArray(JByte)(read_length)
+        count = memory.getBytes(entry, buf)
+        data = memoryview(buf)[:count].tobytes()
+        match_function(flirt, data, int(entry.toString(), 16), rename_function)
         func = flatapi.getFunctionAfter(func)
 
 

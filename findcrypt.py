@@ -8,20 +8,18 @@
 # PyGhidra compatible version
 
 import struct
-import struct
 import copy
 from java.lang.reflect import Array
 from java.lang import Byte
 import consts
 from ghidra.program.model.symbol import SourceType
+from ghidra.program.model.data import ArrayDataType, ByteDataType, DWordDataType, QWordDataType
 from ghidra.program.model.listing import CodeUnit, Data
 from ghidra.program.flatapi import FlatProgramAPI
-from ghidra.util.task import TaskMonitor
 from ghidra.program.model.mem import MemoryAccessException
 from ghidra.app.util import XReferenceUtil
 
 flatapi = FlatProgramAPI(currentProgram)
-monitor = globals().get("monitor") or TaskMonitor.DUMMY
 
 g_fc_prefix_cmt = 'FC: '
 g_fc_prefix_var = 'FC_'
@@ -52,37 +50,14 @@ def get_byte_array_as_bytes(byte_array):
     return bytes(bytearray(b & 0xFF for b in byte_array))
 
 def make_data(addr, const_size, length):
-    # const_size: "B", "L", "Q"
-    # length: number of elements
-    program = currentProgram
-    listing = program.getListing()
-    if const_size == "B":
-        # Create array of bytes
-        # In Ghidra, createByte() creates a single byte. createData(addr, ByteDataType)
-        from ghidra.program.model.data import ByteDataType, ArrayDataType
-        dt = ByteDataType.dataType
-        # To make an array, we need ArrayDataType
-        # But findcrypt_ida just does repeated create_byte or make_array
-        # We will try to clean existing data first
-         # clear code/data
-        flatapi.clearListing(addr, addr.add(length))
-        flatapi.createByte(addr)
-        # Create array
-        listing.createData(addr, ArrayDataType(dt, length, 1))
-
-    elif const_size == "L":
-        from ghidra.program.model.data import DWordDataType, ArrayDataType
-        dt = DWordDataType.dataType
-        flatapi.clearListing(addr, addr.add(length * 4))
-        flatapi.createDWord(addr)
-        listing.createData(addr, ArrayDataType(dt, length, 4))
-
-    elif const_size == "Q":
-        from ghidra.program.model.data import QWordDataType, ArrayDataType
-        dt = QWordDataType.dataType
-        flatapi.clearListing(addr, addr.add(length * 8))
-        flatapi.createQWord(addr)
-        listing.createData(addr, ArrayDataType(dt, length, 8))
+    element = {
+        "B": ByteDataType.dataType,
+        "L": DWordDataType.dataType,
+        "Q": QWordDataType.dataType,
+    }[const_size]
+    array = ArrayDataType(element, length, element.getLength())
+    flatapi.clearListing(addr, addr.add(array.getLength() - 1))
+    currentProgram.getListing().createData(addr, array)
 
 def scan_exact_matches(constant_arrays2):
     print("[*] Searching for crypto constants (Exact Matches)")
@@ -194,10 +169,12 @@ def scan_sparse_matches(constant_arrays2, value_len):
                         try:
                             # Read value_len bytes at tmp_addr + i
                             check_addr = tmp_addr.add(i)
-                            if check_addr > end_addr: break
+                            if end_addr.subtract(check_addr) < value_len - 1:
+                                break
                             
                             buffer = Array.newInstance(Byte.TYPE, value_len)
-                            memory.getBytes(check_addr, buffer)
+                            if memory.getBytes(check_addr, buffer) != value_len:
+                                break
                             # Convert signed java bytes to python unsigned bytes checks
                             mem_bytes_unsigned = bytes(bytearray(b & 0xFF for b in buffer))
                             
@@ -261,7 +238,8 @@ def scan_operand_matches(constant_values):
                     # getScalar(i) returns Scalar object if operand is scalar
                     scalar = inst.getScalar(i)
                     if scalar:
-                        val = scalar.getUnsignedValue()
+                        # Ghidra returns the unsigned bit pattern in a signed Java long.
+                        val = scalar.getUnsignedValue() & 0xffffffffffffffff
                         
                         # Check against constants
                         for const in constant_values:
