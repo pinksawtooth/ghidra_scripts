@@ -13,7 +13,7 @@ import sqlite3
 import struct
 
 from jpype import JArray, JByte
-from ghidra.program.model.listing import CodeUnit
+from ghidra.program.model.listing import BookmarkType, CodeUnit
 from ghidra.program.model.address import AddressSet
 from ghidra.program.model.data import (
     DataTypeConflictHandler,
@@ -37,8 +37,9 @@ if not logger.handlers:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 
 
-SQL_LOOKUP_HASH_VALUE = """
+SQL_LOOKUP_HASH_VALUES = """
 select
+    h.hash_type,
     h.hash_val,
     h.symbol_name,
     l.lib_name,
@@ -49,27 +50,10 @@ from
     source_libs l,
     hash_types t
 where
-    h.hash_val=? and
+    h.hash_val in ({}) and
     h.lib_key=l.lib_key and
-    h.hash_type=t.hash_type;
-"""
-
-SQL_LOOKUP_HASH_TYPE_VALUE = """
-select
-    h.hash_val,
-    h.symbol_name,
-    l.lib_name,
-    t.hash_name,
-    t.hash_size
-from
-    symbol_hashes h,
-    source_libs l,
-    hash_types t
-where
-    h.hash_val=? and
-    h.lib_key=l.lib_key and
-    h.hash_type=t.hash_type and
-    h.hash_type=?;
+    h.hash_type=t.hash_type
+order by h.rowid;
 """
 
 SQL_GET_ALL_HASH_TYPES = """
@@ -82,6 +66,11 @@ from hash_types;
 """
 
 SQL_ADJUST_CACHE_SIZE = "PRAGMA cache_size=200000;"
+
+# For short selections, indexed lookups cost less than loading the database's hash values.
+DWORD_PREFILTER_MIN_BYTES = 512 * 1024
+LOOKUP_BATCH_SIZE = 512
+BOOKMARK_CATEGORY = "Shellcode Hash Search"
 
 
 class SymbolHash(object):
@@ -96,9 +85,10 @@ class SymbolHash(object):
         self.hash_size = hash_size
 
     def __str__(self):
-        return "%s:0x%08x %s!%s" % (
+        return "%s:0x%0*x %s!%s" % (
             self.hash_name,
-            self.hash_val & 0xFFFFFFFF,
+            (self.hash_size + 3) // 4,
+            self.hash_val & ((1 << self.hash_size) - 1),
             self.lib_name,
             self.symbol_name,
         )
@@ -127,30 +117,42 @@ class DbStore(object):
         except sqlite3.Error:
             self.close()
             raise
-        self._cache = {}
-        self._cache_limit = 8192
 
     def close(self):
         if self.conn is not None:
             self.conn.close()
             self.conn = None
 
-    def _cache_get(self, key):
-        return self._cache.get(key)
+    def lookup_symbols(self, values, type_order):
+        distinct = list(set(values))
+        grouped = {}
+        for start in range(0, len(distinct), LOOKUP_BATCH_SIZE):
+            batch = distinct[start:start + LOOKUP_BATCH_SIZE]
+            placeholders = ",".join(["?"] * len(batch))
+            query = SQL_LOOKUP_HASH_VALUES.format(placeholders)
+            for row in self.conn.execute(query, batch):
+                if row[0] in type_order:
+                    grouped.setdefault(row[1], []).append(row)
+        # The first match at each address determines its structure field name.
+        matches = {}
+        for value, rows in grouped.items():
+            rows.sort(key=lambda row: type_order[row[0]])
+            matches[value] = [SymbolHash(*row[1:]) for row in rows]
+        return matches
 
-    def _cache_set(self, key, value):
-        if len(self._cache) >= self._cache_limit:
-            self._cache.clear()
-        self._cache[key] = value
-
-    def get_symbol_by_hash(self, hash_val):
-        ret_list = []
-        cur = self.conn.execute(
-            SQL_LOOKUP_HASH_VALUE, (ctypes.c_int64(hash_val).value,)
+    def dword_hash_values(self, seed, progress):
+        # XOR with a DWORD only changes the low 32 bits of the signed SQLite integer.
+        low = seed & ~0xffffffff
+        cursor = self.conn.execute(
+            "SELECT DISTINCT hash_val FROM symbol_hashes WHERE hash_val BETWEEN ? AND ?",
+            (low, low + 0xffffffff),
         )
-        for row in cur:
-            ret_list.append(SymbolHash(*row))
-        return ret_list
+        values = set()
+        while rows := cursor.fetchmany(8192):
+            if progress is not None:
+                progress.checkCancelled()
+            values.update(value for value, in rows)
+        return values
 
     def get_all_hash_types(self):
         ret_arr = []
@@ -158,21 +160,6 @@ class DbStore(object):
         for row in cur:
             ret_arr.append(HashType(*row))
         return ret_arr
-
-    def get_symbol_by_type_hash(self, hash_type, hash_val):
-        key = (hash_type, hash_val)
-        cached = self._cache_get(key)
-        if cached is not None:
-            return cached
-        ret_list = []
-        cur = self.conn.execute(
-            SQL_LOOKUP_HASH_TYPE_VALUE,
-            (ctypes.c_int64(hash_val).value, hash_type),
-        )
-        for row in cur:
-            ret_list.append(SymbolHash(*row))
-        self._cache_set(key, ret_list)
-        return ret_list
 
 
 class SearchParams(object):
@@ -189,19 +176,19 @@ class SearchParams(object):
 
 
 
-def append_eol_comment(addr, comment):
+def append_symbol_comments(addr, symbols):
     listing = currentProgram.getListing()
     cu = listing.getCodeUnitAt(addr)
     if cu is None:
         return
-    existing = cu.getComment(CodeUnit.EOL_COMMENT)
-    if existing:
-        if comment in existing:
-            return
-        new_comment = existing + "\n" + comment
-    else:
-        new_comment = comment
-    cu.setComment(CodeUnit.EOL_COMMENT, new_comment)
+    existing = cu.getComment(CodeUnit.EOL_COMMENT) or ""
+    updated = existing
+    for sym in symbols:
+        comment = "%s!%s" % (sym.lib_name, sym.symbol_name)
+        if comment not in updated:
+            updated = updated + "\n" + comment if updated else comment
+    if updated != existing:
+        cu.setComment(CodeUnit.EOL_COMMENT, updated)
 
 
 def get_script_dir():
@@ -302,7 +289,9 @@ class ShellcodeHashSearcher(object):
         self.params = params
         self.hits = []
         self.hit_set = set()
+        self.bookmarks = currentProgram.getBookmarkManager()
         self.ptr_size = currentProgram.getDefaultPointerSize() or 4
+        self.seed = ctypes.c_int64(params.xor_seed).value if params.use_xor_seed else 0
 
     def add_hit(self, addr, sym):
         offset = int(addr.getOffset())
@@ -311,15 +300,48 @@ class ShellcodeHashSearcher(object):
         self.hits.append(HashHit(offset, sym))
         self.hit_set.add(offset)
 
-    def markup_line(self, addr, sym):
-        comment = "%s!%s" % (sym.lib_name, sym.symbol_name)
-        append_eol_comment(addr, comment)
+    def bookmark_matches(self, addr, descriptions):
+        bookmark = self.bookmarks.getBookmark(addr, BookmarkType.ANALYSIS, BOOKMARK_CATEGORY)
+        previous = str(bookmark.getComment() or "") if bookmark is not None else ""
+        existing = set(previous.splitlines())
+        additions = [line for line in dict.fromkeys(descriptions) if line not in existing]
+        if additions:
+            parts = [previous] if previous else []
+            self.bookmarks.setBookmark(
+                addr, BookmarkType.ANALYSIS, BOOKMARK_CATEGORY, "\n".join(parts + additions)
+            )
+
+    def record_candidates(self, candidates, type_order, to_address):
+        matches = self.dbstore.lookup_symbols((value for _, value in candidates), type_order)
+        if not matches:
+            return
+        progress = monitor
+        for i, (location, value) in enumerate(candidates):
+            if i % LOOKUP_BATCH_SIZE == 0 and progress is not None:
+                progress.checkCancelled()
+            symbols = matches.get(value)
+            if not symbols:
+                continue
+            addr = to_address(location)
+            self.add_hit(addr, symbols[0])
+            descriptions = [str(sym) for sym in symbols]
+            println("\n".join("%s - %s" % (addr, line) for line in descriptions))
+            self.bookmark_matches(addr, descriptions)
+            append_symbol_comments(addr, symbols)
 
     def look_for_op_args(self, address_set):
         listing = currentProgram.getListing()
+        type_order = {h.hash_type: i for i, h in enumerate(self.params.hash_types)}
+        seed = self.seed
+        progress = monitor
+        candidates = []
+
+        def instruction_address(inst):
+            return inst.getAddress()
+
         for inst in listing.getInstructions(address_set, True):
-            if monitor is not None:
-                monitor.checkCancelled()
+            if progress is not None:
+                progress.checkCancelled()
             for i in range(inst.getNumOperands()):
                 op_type = inst.getOperandType(i)
                 if not OperandType.isScalar(op_type):
@@ -327,41 +349,42 @@ class ShellcodeHashSearcher(object):
                 scalar = inst.getScalar(i)
                 if scalar is None:
                     continue
-                opval = scalar.getUnsignedValue()
-                bit_len = self.get_scalar_bit_length(scalar)
-                if bit_len and bit_len < 64:
-                    opval &= (1 << bit_len) - 1
-                if self.params.use_xor_seed:
-                    opval ^= self.params.xor_seed
-                for h in self.params.hash_types:
-                    # TODO: optimize this loop, redundant if many types
-                    # Ideally we used the pre-fetched type to filter but current DB layout differs.
-                    # This logic matches original but is slightly inefficient.
-                    hits = self.dbstore.get_symbol_by_type_hash(h.hash_type, opval)
-                    for sym in hits:
-                        addr = inst.getAddress()
-                        logger.info("0x%08x - %s", int(addr.getOffset()), str(sym))
-                        self.add_hit(addr, sym)
-                        self.markup_line(addr, sym)
+                candidates.append((inst, scalar.getUnsignedValue() ^ seed))
+            if len(candidates) >= LOOKUP_BATCH_SIZE:
+                self.record_candidates(candidates, type_order, instruction_address)
+                candidates.clear()
+        if candidates:
+            self.record_candidates(candidates, type_order, instruction_address)
 
     def look_for_dword_array(self, address_set):
         memory = currentProgram.getMemory()
-        hash_types_32 = [h for h in self.params.hash_types if h.hash_size == 32]
-        if not hash_types_32:
+        type_order = {
+            h.hash_type: i for i, h in enumerate(self.params.hash_types)
+            if h.hash_size == 32
+        }
+        if not type_order:
             logger.info("No 32-bit hash types available for dword search.")
             return
-        chunk_size = 1024 * 1024
+        progress = monitor
+        seed = self.seed
+        known = None
+        if address_set.getNumAddresses() >= DWORD_PREFILTER_MIN_BYTES:
+            known = self.dbstore.dword_hash_values(seed, progress)
+            if not known:
+                return
+        unpack_dword = struct.Struct("<I").unpack_from
+        chunk_size = 64 * 1024
         for addr_range in address_set.getAddressRanges():
-            if monitor is not None:
-                monitor.checkCancelled()
+            if progress is not None:
+                progress.checkCancelled()
             start = addr_range.getMinAddress()
             end = addr_range.getMaxAddress()
             length = int(end.subtract(start)) + 1
             offset = 0
             tail = b""
             while offset < length:
-                if monitor is not None:
-                    monitor.checkCancelled()
+                if progress is not None:
+                    progress.checkCancelled()
                 read_len = min(chunk_size, length - offset)
                 buf = JArray(JByte)(read_len)
                 try:
@@ -372,19 +395,13 @@ class ShellcodeHashSearcher(object):
                     break
                 data = tail + memoryview(buf)[:count].tobytes()
                 base_offset = offset - len(tail)
+                candidates = []
                 for i in range(0, len(data) - 3):
-                    val = struct.unpack_from("<I", data, i)[0]
-                    if self.params.use_xor_seed:
-                        val ^= self.params.xor_seed
-                    for h in hash_types_32:
-                        hits = self.dbstore.get_symbol_by_type_hash(h.hash_type, val)
-                        for sym in hits:
-                            addr = start.add(base_offset + i)
-                            logger.info(
-                                "0x%08x - %s", int(addr.getOffset()), str(sym)
-                            )
-                            self.add_hit(addr, sym)
-                            self.markup_line(addr, sym)
+                    val = unpack_dword(data, i)[0] ^ seed
+                    if known is None or val in known:
+                        candidates.append((i, val))
+                if candidates:
+                    self.record_candidates(candidates, type_order, lambda i: start.add(base_offset + i))
                 tail = data[-3:] if len(data) >= 3 else data
                 offset += count
 
@@ -402,19 +419,6 @@ class ShellcodeHashSearcher(object):
         finally:
             self.dbstore.close()
         logger.info("Done.")
-
-    def get_scalar_bit_length(self, scalar):
-        try:
-            return scalar.getBitLength()
-        except Exception:
-            pass
-        attr = getattr(scalar, "bitLength", None)
-        if attr is None:
-            return None
-        try:
-            return attr() if callable(attr) else attr
-        except Exception:
-            return None
 
     def post_process_hits(self):
         if not self.hits:
