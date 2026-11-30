@@ -154,7 +154,7 @@ sql_find_symbol_hash_type_lib_symbol='''
 select 
     hash_key
 from symbol_hashes
-where hash_val=? and hash_type=? and lib_key=? and symbol_name=?;
+where hash_val=? and hash_type=? and lib_key=? and symbol_name in (?, cast(? as blob));
 '''
 
 ############################################################
@@ -1393,6 +1393,8 @@ class ShellcodeDbCreator(object):
 
     def addSymbolHash(self, hashVal, hashType, libKey, symbolName):
         '''Note: requires explicit commit afterwards by caller'''
+        # Compare both SQLite storage types when extending an existing database.
+        nameText = symbolName.decode('latin-1') if isinstance(symbolName, bytes) else symbolName
         #determine if tuple (hashVal, hashType, libKey, symbolName) already exists or not
         #print "Trying to add symbol: %s %s, %s %s, %s %s, %s %s" % (
         #    type(hashVal), str(hashVal), 
@@ -1400,13 +1402,13 @@ class ShellcodeDbCreator(object):
         #    type(libKey), str(libKey),
         #    type(symbolName), str(symbolName))
         cur = self.conn.execute(sql_find_symbol_hash_type_lib_symbol, 
-            (ctypes.c_int64(hashVal).value, hashType, libKey, symbolName)
+            (ctypes.c_int64(hashVal).value, hashType, libKey, nameText, symbolName)
         )
         retList = cur.fetchall()
         if len(retList) == 0:
             #insert it now
             cur = self.conn.execute(sql_add_symbol_hash, 
-                (ctypes.c_int64(hashVal).value, hashType, libKey, symbolName)
+                (ctypes.c_int64(hashVal).value, hashType, libKey, nameText)
             )
             if cur is None:
                 raise RuntimeError("Cursor is None following symbol hash insert")

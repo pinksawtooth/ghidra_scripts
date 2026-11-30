@@ -79,27 +79,23 @@ def read_memory(memory, addr, length):
 
 
 def read_tail(memory, addr, length):
-    """Read up to `length` bytes of what follows a range, as a window that runs off the end of the range sees them.
-
-    Returns (data, hard). Memory.getBytes() returns a short count when readable memory ends, but throws when
-    it reaches a byte mapped block whose source cannot be read; hard says it was the latter."""
+    """Read the available prefix after a range, even if a byte-mapped block ends the read early."""
     for n in range(length, 0, -1):
         buf = JArray(JByte)(n)
         try:
             count = memory.getBytes(addr, buf)
         except MemoryAccessException:
             continue
-        return bytes(buf)[:count], n < length
-    block = memory.getBlock(addr)
-    return b"", block is not None and block.isMapped()
+        return bytes(buf)[:count]
+    return b""
 
 
 def iter_chunks(memory, start, length, lookahead, tail=0):
-    """Yield (offset, data, owned, hard) covering [start, start+length) in CHUNK_SIZE pieces.
+    """Yield (offset, data, owned) covering [start, start+length) in CHUNK_SIZE pieces.
 
     data holds `owned` bytes followed by the next `lookahead` bytes of the range, so a match that starts in
     the owned part and is at most lookahead + 1 bytes long lies completely inside data. A piece that reaches
-    the end of the range also gets up to `tail` bytes of what follows it (see read_tail for `hard`)."""
+    the end of the range also gets up to `tail` bytes of what follows it."""
     offset = 0
     while offset < length:
         g_monitor.checkCancelled()
@@ -108,14 +104,12 @@ def iter_chunks(memory, start, length, lookahead, tail=0):
             owned += 1  # never leave a single byte for the last piece
         end = min(offset + owned + lookahead, length)
         data = read_memory(memory, start.add(offset), end - offset)
-        hard = False
         if tail and end == length and len(data) == end - offset:
             try:
-                extra, hard = read_tail(memory, start.add(length), tail)
-                data += extra
+                data += read_tail(memory, start.add(length), tail)
             except AddressOutOfBoundsException:
                 pass  # the range ends at the last address of its space
-        yield offset, data, owned, hard
+        yield offset, data, owned
         offset += owned
 
 
@@ -162,7 +156,7 @@ def find_exact(memory, patterns):
     for rng in memory.getLoadedAndInitializedAddressSet().getAddressRanges():
         g_monitor.checkCancelled()
         start = rng.getMinAddress()
-        for offset, data, owned, _ in iter_chunks(memory, start, int(rng.getLength()), longest - 1):
+        for offset, data, owned in iter_chunks(memory, start, int(rng.getLength()), longest - 1):
             for needle, found in hits.items():
                 limit = min(len(data), owned - 1 + len(needle))
                 pos = data.find(needle, 0, limit)
@@ -220,7 +214,7 @@ def sparse_block_hits_legacy(memory, block, sparse, value_len):
         cur = start
         while cur.compareTo(end) < 0:
             found = memory.findBytes(cur, end, pattern.first, None, True, g_monitor)
-            if found is None:
+            if found is None or end.subtract(found) < len(pattern.first) - 1:
                 break
             try:
                 tmp = found.add(value_len)
@@ -236,11 +230,12 @@ def sparse_block_hits_legacy(memory, block, sparse, value_len):
                         check = tmp.add(i)
                     except AddressOutOfBoundsException:
                         break
-                    if check.compareTo(end) > 0:
+                    if end.subtract(check) < value_len - 1:
                         break
                     buf = JArray(JByte)(value_len)
                     try:
-                        memory.getBytes(check, buf)
+                        if memory.getBytes(check, buf) != value_len:
+                            break
                     except MemoryAccessException:
                         break
                     if bytes(buf) == chunk:
@@ -272,26 +267,23 @@ def sparse_block_hits(memory, block, sparse, value_len, lookahead):
         return sparse_block_hits_legacy(memory, block, sparse, value_len)
     start = block.getStart()
     for part_offset, part_length in parts:
-        for offset, data, owned, hard in iter_chunks(memory, start.add(part_offset), part_length, lookahead,
-                                                     value_len - 1):
+        for offset, data, owned in iter_chunks(memory, start.add(part_offset), part_length, lookahead):
             if not data:
                 continue
             base = part_offset + offset  # offset of data[0] within the block
             avail = len(data)
-            # A read that runs off readable memory comes back zero filled, unless Ghidra throws instead.
-            padded = data if hard else data + bytes(value_len)
             last = size - 1 - base  # index of the block's last byte within data
             present = {}
             starts = {}
             for index, pattern in enumerate(sparse):
                 g_monitor.checkCancelled()
-                if not all(chunk_present(present, padded, c) for c in pattern.probes):
+                if not all(chunk_present(present, data, c) for c in pattern.probes):
                     continue
                 first = pattern.first
                 candidates = starts.get(first)
                 if candidates is None:
                     candidates = starts[first] = []
-                    stop = min(avail, owned - 1 + len(first), last + len(first))
+                    stop = min(avail, owned - 1 + len(first))
                     pos = data.find(first, 0, stop)
                     while pos != -1:
                         candidates.append(pos)
@@ -301,8 +293,8 @@ def sparse_block_hits(memory, block, sparse, value_len, lookahead):
                 for pos in candidates:
                     tmp = pos + value_len
                     for chunk in pattern.rest:
-                        hi = min(tmp + SPARSE_GAP, last, avail - 1)
-                        nxt = padded.find(chunk, tmp + 1, hi + value_len) if hi > tmp else -1
+                        hi = min(tmp + SPARSE_GAP, avail - value_len)
+                        nxt = data.find(chunk, tmp + 1, hi + value_len) if hi > tmp else -1
                         if nxt < 0:
                             break
                         tmp = nxt + value_len
@@ -394,7 +386,7 @@ def scan_operand_x86(by_value):
         for part_offset, part_length in readable_parts(memory, block):
             part = start.add(part_offset)
             last_end = -1  # end of the previously decoded instruction, as an offset from the start of the part
-            for offset, data, owned, _ in iter_chunks(memory, part, part_length, lookahead, lookahead):
+            for offset, data, owned in iter_chunks(memory, part, part_length, lookahead, lookahead):
                 positions = set()
                 for needle in needles:
                     limit = min(len(data), owned - 1 + len(needle))
@@ -418,7 +410,7 @@ def scan_operand_x86(by_value):
                     for i in range(inst.getNumOperands()):
                         scalar = inst.getScalar(i)
                         if scalar is not None:
-                            consts.extend(by_value.get(scalar.getUnsignedValue(), ()))
+                            consts.extend(by_value.get(scalar.getUnsignedValue() & 0xffffffffffffffff, ()))
                     if consts:
                         found.append((inst, consts))
 
@@ -443,7 +435,7 @@ def scan_operand_generic(by_value):
                 for i in range(inst.getNumOperands()):
                     scalar = inst.getScalar(i)
                     if scalar is not None:
-                        for const in by_value.get(scalar.getUnsignedValue(), ()):
+                        for const in by_value.get(scalar.getUnsignedValue() & 0xffffffffffffffff, ()):
                             report_operand_constant(inst, const)
 
 
