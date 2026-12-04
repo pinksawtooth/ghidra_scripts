@@ -289,6 +289,7 @@ class ShellcodeHashSearcher(object):
         self.params = params
         self.hits = []
         self.hit_set = set()
+        self.reported_matches = set()
         self.bookmarks = currentProgram.getBookmarkManager()
         self.ptr_size = currentProgram.getDefaultPointerSize() or 4
         self.seed = ctypes.c_int64(params.xor_seed).value if params.use_xor_seed else 0
@@ -323,11 +324,19 @@ class ShellcodeHashSearcher(object):
             if not symbols:
                 continue
             addr = to_address(location)
-            self.add_hit(addr, symbols[0])
-            descriptions = [str(sym) for sym in symbols]
+            new_symbols = []
+            for sym in symbols:
+                key = (addr, sym.hash_name, sym.hash_val, sym.lib_name, sym.symbol_name)
+                if key not in self.reported_matches:
+                    self.reported_matches.add(key)
+                    new_symbols.append(sym)
+            if not new_symbols:
+                continue
+            self.add_hit(addr, new_symbols[0])
+            descriptions = [str(sym) for sym in new_symbols]
             println("\n".join("%s - %s" % (addr, line) for line in descriptions))
             self.bookmark_matches(addr, descriptions)
-            append_symbol_comments(addr, symbols)
+            append_symbol_comments(addr, new_symbols)
 
     def look_for_op_args(self, address_set):
         listing = currentProgram.getListing()
